@@ -22,9 +22,27 @@ public sealed class SaveManagementServiceTests
         {
             var manager = CreateManager(root, 2);
             await Assert.ThrowsAsync<InvalidOperationException>(() => manager.IsSlotOccupiedAsync(0));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.IsSlotOccupiedAsync(-1));
             Assert.True((await manager.InitializeAsync()).IsSuccess);
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => manager.IsSlotOccupiedAsync(-1));
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => manager.IsSlotOccupiedAsync(2));
+        }
+        finally { Delete(root); }
+    }
+
+    [Fact]
+    public async Task CancellationBeforeGameplaySaveCommitPropagates()
+    {
+        var root = CreateDirectory();
+        try
+        {
+            var manager = CreateManager(root, 1);
+            await manager.InitializeAsync();
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manager.SaveAsync(0, ValidSave(), false, cancellation.Token));
+            Assert.False(await manager.IsSlotOccupiedAsync(0));
         }
         finally { Delete(root); }
     }

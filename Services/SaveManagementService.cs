@@ -25,7 +25,7 @@ public sealed class SaveManagementService
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         this.storageFactory = storageFactory ?? throw new ArgumentNullException(nameof(storageFactory));
         this.timeProvider = timeProvider ?? TimeProvider.System;
-        rootDirectory = Path.GetFullPath(configuration.RootDirectory);
+        rootDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(configuration.RootDirectory));
         metadataDirectory = Path.Combine(rootDirectory, "Metadata");
     }
 
@@ -64,7 +64,7 @@ public sealed class SaveManagementService
     public Task<SaveSlotDeleteResult> DeleteAsync(int slotIndex, CancellationToken cancellationToken = default) =>
         ExecuteSlotAsync(slotIndex, () => DeleteCoreAsync(slotIndex, cancellationToken), cancellationToken);
 
-    private async Task<SaveInitializationResult> InitializeCoreAsync()
+    private async Task<SaveInitializationResult> InitializeCoreAsync(CancellationToken cancellationToken = default)
     {
         try
         {
@@ -77,15 +77,21 @@ public sealed class SaveManagementService
                 {
                     await WithSlotLockAsync(index, async () =>
                     {
-                        if (!await GameplayStorage(index).ExistsAsync() && await MetadataStorage(index).ExistsAsync()) await MetadataStorage(index).DeleteAsync();
+                        if (!await GameplayStorage(index).ExistsAsync(cancellationToken) && await MetadataStorage(index).ExistsAsync(cancellationToken)) await MetadataStorage(index).DeleteAsync(cancellationToken);
                         return true;
-                    }, CancellationToken.None);
+                    }, cancellationToken);
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception exception) { warnings.Add(new SaveInitializationWarning(index, exception)); }
             }
             var result = new SaveInitializationResult(SaveInitializationStatus.Initialized, warnings);
             lock (initializationSync) { initialized = true; initializationResult = result; }
             return result;
+        }
+        catch (OperationCanceledException)
+        {
+            lock (initializationSync) { initializationTask = null; }
+            throw;
         }
         catch (Exception exception)
         {
@@ -116,6 +122,7 @@ public sealed class SaveManagementService
             await MetadataStorage(index).SaveAsync(serializer.Serialize(metadata), cancellationToken);
             return new(index, SaveSlotSaveStatus.Saved, metadata);
         }
+        catch (OperationCanceledException exception) { return new(index, SaveSlotSaveStatus.SavedWithMetadataUnavailable, null, exception); }
         catch (Exception exception) { return new(index, SaveSlotSaveStatus.SavedWithMetadataUnavailable, null, exception); }
     }
 
@@ -147,6 +154,7 @@ public sealed class SaveManagementService
             await MetadataStorage(index).DeleteAsync(cancellationToken);
             return new(index, occupied ? SaveSlotDeleteStatus.Deleted : SaveSlotDeleteStatus.Empty);
         }
+        catch (OperationCanceledException exception) { return new(index, occupied ? SaveSlotDeleteStatus.DeletedWithMetadataCleanupIncomplete : SaveSlotDeleteStatus.EmptyWithMetadataCleanupIncomplete, exception); }
         catch (Exception exception) { return new(index, occupied ? SaveSlotDeleteStatus.DeletedWithMetadataCleanupIncomplete : SaveSlotDeleteStatus.EmptyWithMetadataCleanupIncomplete, exception); }
     }
 
@@ -170,6 +178,7 @@ public sealed class SaveManagementService
                 throw new InvalidDataException("Slot metadata is inconsistent.");
             return (metadata, null);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception exception) { return (null, exception); }
     }
 
@@ -177,7 +186,7 @@ public sealed class SaveManagementService
     private ISaveStorage MetadataStorage(int index) => storageFactory.Create(Path.Combine(metadataDirectory, $"slot_{index}.json"));
     private Task<T> ExecuteSlotAsync<T>(int index, Func<Task<T>> action, CancellationToken cancellationToken)
     {
-        ValidateIndex(index); EnsureInitialized(); return WithSlotLockAsync(index, action, cancellationToken);
+        EnsureInitialized(); ValidateIndex(index); return WithSlotLockAsync(index, action, cancellationToken);
     }
     private async Task<T> WithSlotLockAsync<T>(int index, Func<Task<T>> action, CancellationToken cancellationToken)
     {
