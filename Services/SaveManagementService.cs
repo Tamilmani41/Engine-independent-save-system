@@ -191,7 +191,9 @@ public sealed class SaveManagementService
     private async Task<T> WithSlotLockAsync<T>(int index, Func<Task<T>> action, CancellationToken cancellationToken)
     {
         var gate = SlotLocks.GetOrAdd(Path.Combine(rootDirectory, $"slot_{index}.json"), static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken); try { return await action(); } finally { gate.Release(); }
+        await gate.WaitAsync(cancellationToken);
+        try { return await action(); } 
+        finally { gate.Release(); }
     }
     private void ValidateIndex(int index) { if ((uint)index >= (uint)configuration.SlotCount) throw new ArgumentOutOfRangeException(nameof(index)); }
     private void EnsureInitialized() { if (!initialized) throw new InvalidOperationException("InitializeAsync must complete successfully before slot operations."); }
