@@ -16,7 +16,7 @@ public sealed class SaveManagementService
     private readonly string metadataDirectory;
     private readonly object initializationSync = new();
     private Task<SaveInitializationResult>? initializationTask;
-    private bool initialized;
+    private volatile bool initialized;
     private SaveInitializationResult? initializationResult;
 
     public SaveManagementService(SaveSlotConfiguration configuration, ISaveSerializer serializer, ISaveStorageFactory storageFactory, TimeProvider? timeProvider = null)
@@ -28,6 +28,12 @@ public sealed class SaveManagementService
         rootDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(configuration.RootDirectory));
         metadataDirectory = Path.Combine(rootDirectory, "Metadata");
     }
+
+    /// <summary>The number of configured, zero-based slots.</summary>
+    public int SlotCount => configuration.SlotCount;
+
+    /// <summary>Whether this manager has completed initialization successfully.</summary>
+    public bool IsInitialized => initialized;
 
     public Task<SaveInitializationResult> InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -47,13 +53,17 @@ public sealed class SaveManagementService
     public Task<SaveSlotInfo> GetSlotInfoAsync(int slotIndex, CancellationToken cancellationToken = default) =>
         ExecuteSlotAsync(slotIndex, () => GetSlotInfoCoreAsync(slotIndex, cancellationToken), cancellationToken);
 
-    public async Task<IReadOnlyList<SaveSlotInfo>> GetSlotsAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<SaveSlotInfo>> GetAllSlotsAsync(CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
         var slots = new List<SaveSlotInfo>(configuration.SlotCount);
         for (var index = 0; index < configuration.SlotCount; index++) slots.Add(await GetSlotInfoAsync(index, cancellationToken));
         return slots;
     }
+
+    /// <summary>Returns every configured slot in ascending slot-index order.</summary>
+    public Task<IReadOnlyList<SaveSlotInfo>> GetSlotsAsync(CancellationToken cancellationToken = default) =>
+        GetAllSlotsAsync(cancellationToken);
 
     public Task<SaveSlotSaveResult> SaveAsync(int slotIndex, GameSaveData saveData, bool allowOverwrite, CancellationToken cancellationToken = default) =>
         ExecuteSlotAsync(slotIndex, () => SaveCoreAsync(slotIndex, saveData, allowOverwrite, cancellationToken), cancellationToken);
@@ -113,7 +123,11 @@ public sealed class SaveManagementService
         if (occupied) (previousMetadata, metadataDiagnostic) = await TryReadMetadataAsync(index, cancellationToken);
 
         await new SaveService(serializer, gameplay).SaveAsync(data, cancellationToken);
-        if (occupied && previousMetadata is null) return new(index, SaveSlotSaveStatus.SavedWithMetadataUnavailable, null, metadataDiagnostic);
+        if (occupied && previousMetadata is null)
+        {
+            metadataDiagnostic ??= new InvalidDataException("Existing slot metadata is unavailable.");
+            return new(index, SaveSlotSaveStatus.SavedWithMetadataUnavailable, null, metadataDiagnostic);
+        }
 
         var now = timeProvider.GetUtcNow();
         var metadata = new SaveSlotMetadata { SlotIndex = index, CreatedAt = previousMetadata?.CreatedAt ?? now, LastSavedAt = now, SaveVersion = data.SaveVersion };
@@ -163,8 +177,14 @@ public sealed class SaveManagementService
         var occupied = await GameplayStorage(index).ExistsAsync(cancellationToken);
         var (metadata, diagnostic) = await TryReadMetadataAsync(index, cancellationToken);
         if (!occupied && metadata is not null) diagnostic = new InvalidDataException("Metadata exists without gameplay data.");
-        var availability = occupied && metadata is not null ? SaveSlotMetadataAvailability.Available : SaveSlotMetadataAvailability.Unavailable;
-        return new(index, occupied, occupied ? metadata : null, availability, diagnostic);
+        return new(
+            index,
+            occupied,
+            metadata is not null,
+            metadata?.CreatedAt,
+            metadata?.LastSavedAt,
+            metadata?.SaveVersion,
+            diagnostic);
     }
 
     private async Task<(SaveSlotMetadata? Metadata, Exception? Diagnostic)> TryReadMetadataAsync(int index, CancellationToken cancellationToken)

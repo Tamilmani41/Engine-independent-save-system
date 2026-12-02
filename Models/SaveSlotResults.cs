@@ -12,7 +12,18 @@ public sealed record SaveInitializationResult(SaveInitializationStatus Status, I
     public bool IsSuccess => Status == SaveInitializationStatus.Initialized;
 }
 
-public sealed record SaveSlotInfo(int SlotIndex, bool IsOccupied, SaveSlotMetadata? Metadata, SaveSlotMetadataAvailability MetadataAvailability, Exception? Diagnostic = null);
+/// <summary>
+/// An immutable, non-loading snapshot of a configured slot. Metadata fields are
+/// populated only when the metadata file was successfully read and validated.
+/// </summary>
+public sealed record SaveSlotInfo(
+    int SlotIndex,
+    bool IsOccupied,
+    bool MetadataAvailable,
+    DateTimeOffset? CreatedAt,
+    DateTimeOffset? LastSavedAt,
+    int? SaveVersion,
+    Exception? Diagnostic = null);
 public sealed record SaveSlotSaveResult(int SlotIndex, SaveSlotSaveStatus Status, SaveSlotMetadata? Metadata = null, Exception? Diagnostic = null);
 public sealed record SaveSlotLoadResult(int SlotIndex, SaveSlotLoadStatus Status, GameSaveData? SaveData = null, SaveSlotMetadata? Metadata = null, Exception? GameplayDiagnostic = null, Exception? MetadataDiagnostic = null);
 public sealed record SaveSlotDeleteResult(int SlotIndex, SaveSlotDeleteStatus Status, Exception? Diagnostic = null);
