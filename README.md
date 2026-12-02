@@ -1,264 +1,119 @@
 # Engine-Independent Save System
 
-A reusable C# save system designed to operate independently of game engines such as Unity, Godot, and Unreal Engine.
+An engine-independent .NET 10 library for validated JSON game saves. It has no Unity, Godot, Unreal, or other game-engine dependency.
 
-The project separates game data, serialization, storage, and service responsibilities through interfaces, making the system easier to maintain and extend.
-
-## Features
-
-- Engine-independent save data models.
-- Support for both 2D and 3D positions.
-- JSON serialization.
-- Interface-based serialization and storage.
-- File-based local storage.
-- Save data validation.
-- Configurable maximum save-file size.
-- Asynchronous file operations with cancellation support.
-- Temporary-file-based save replacement.
-- Unit tests using xUnit.
+V1 provides a single-save API (`SaveService`). V2 adds a fixed, application-configured set of save slots through `SaveManagementService` while retaining V1 unchanged.
 
 ## Architecture
 
-The system separates responsibilities into distinct layers:
+- `Models/` — gameplay data, slot configuration, metadata, and immutable result models.
+- `Abstractions/` — serializer, storage, and storage-factory contracts.
+- `Serialization/` — strict `System.Text.Json` serialization.
+- `Storage/` — bounded, temporary-file-backed local storage.
+- `Services/` — validation, V1 `SaveService`, and V2 `SaveManagementService`.
 
-| Component | Responsibility |
-|---|---|
-| Models | Defines game save data and position representations. |
-| Abstractions | Defines serialization and storage contracts. |
-| Serialization | Converts save data to and from JSON. |
-| Storage | Handles local file operations. |
-| Services | Coordinates validation, serialization, and storage. |
+`SaveService` coordinates exactly one `ISaveStorage`. `SaveManagementService` derives per-slot paths, coordinates gameplay and metadata storage, and does not put engine-specific data into the library.
 
-### Project Structure
+## V2 setup and lifecycle
+
+```csharp
+var manager = new SaveManagementService(
+    new SaveSlotConfiguration("Saves", slotCount: 3),
+    new JsonSaveSerializer(),
+    new FileSaveStorageFactory(),
+    TimeProvider.System);
+
+SaveInitializationResult initialized = await manager.InitializeAsync();
+if (!initialized.IsSuccess)
+    throw initialized.Diagnostic!;
+
+IReadOnlyList<SaveSlotInfo> slots = await manager.GetAllSlotsAsync();
+```
+
+`SlotCount` is fixed for a manager and must be greater than zero. Indices are zero-based: `0` through `SlotCount - 1`. `IsInitialized` becomes `true` only after successful initialization.
+
+Initialization is mandatory before save, load, delete, occupancy, or slot-info operations. Before initialization these operations throw `InvalidOperationException`; after successful initialization invalid indices throw `ArgumentOutOfRangeException` before storage or lock access.
+
+Initialization creates the root directory and its `Metadata` child directory, but never creates empty slot files. A failed initialization leaves the manager uninitialized so a later `InitializeAsync` can retry. Concurrent calls share one initialization operation; cancelling one caller only cancels that caller's wait, not the shared initialization.
+
+Increasing a slot count in a later manager exposes new logical slots. Reducing it merely makes higher indices inaccessible; their gameplay and metadata files are left untouched and can be reached again by a later larger configuration.
+
+## Slot format and occupancy
 
 ```text
-EngineIndependentSaveSystem/
-│
-├── Models/
-│   ├── GameSaveData.cs
-│   ├── PlayerSaveData.cs
-│   ├── EnemySaveData.cs
-│   ├── Position2D.cs
-│   ├── Position3D.cs
-│   └── PositionDimension.cs
-│
-├── Abstractions/
-│   ├── ISaveSerializer.cs
-│   └── ISaveStorage.cs
-│
-├── Serialization/
-│   └── JsonSaveSerializer.cs
-│
-├── Storage/
-│   └── FileSaveStorage.cs
-│
-└── Services/
-    ├── SaveService.cs
-    └── GameSaveDataValidator.cs
+Saves/
+├── slot_0.json       # gameplay
+├── slot_1.json
+└── Metadata/
+    ├── slot_0.json   # system metadata
+    └── slot_1.json
 ```
 
-### Dependency Design
+Gameplay-file existence alone determines occupancy. A corrupted gameplay file is still occupied. Metadata can never make a slot occupied.
 
-`SaveService` depends on `ISaveSerializer` and `ISaveStorage`, rather than directly depending on concrete implementations.
+`GetAllSlotsAsync` returns every configured slot in ascending index order without deserializing gameplay. Each immutable `SaveSlotInfo` exposes `SlotIndex`, `IsOccupied`, `MetadataAvailable`, nullable `CreatedAt`, `LastSavedAt`, `SaveVersion`, and optional `Diagnostic`. Metadata fields are populated only when metadata is read and validated successfully. A valid orphaned metadata file is shown as available with an inconsistency diagnostic, while the slot remains empty.
 
-This allows serialization and storage implementations to be replaced independently, provided they follow their respective interface contracts.
+Metadata contains only:
 
-For example, the JSON serializer could eventually be replaced with another serialization implementation without requiring changes to the service's coordination logic.
+- `SlotIndex`
+- UTC `CreatedAt`
+- UTC `LastSavedAt`
+- gameplay `SaveVersion`
 
-Similarly, a different storage implementation could be introduced without changing the save-data models.
+`SaveVersion` remains the V1 gameplay-format version (currently `1`); it is not a metadata-format version. Future gameplay schema changes must increment it and add an explicit migration strategy rather than silently accepting older data.
 
-These alternative implementations are architectural extension points, not features included in V1.
-
-## Save Format and Validation
-
-The current save format uses JSON.
-
-`GameSaveData.SaveVersion` is required and must equal `1`.
-
-Future schema changes must increment the version. Automatic save migrations are outside the scope of V1.
-
-The JSON serializer uses strict deserialization rules:
-
-- Unknown properties are rejected.
-- Missing required properties are rejected.
-- Malformed JSON is rejected.
-- Unsupported constructor data is rejected.
-
-### Position Representation
-
-Each player and enemy record must declare its position dimension.
-
-| Position Dimension | Required Data |
-|---|---|
-| `TwoD` | `Position2D` |
-| `ThreeD` | `Position3D` |
-
-Exactly one matching coordinate object must be populated.
-
-Additional validation includes:
-
-- Coordinates must contain finite values.
-- Enemy IDs must be non-empty.
-- Enemy IDs must be unique using ordinal comparison.
-- Unsupported save versions are rejected.
-- Health and score have no library-imposed domain range.
-
-## Usage
-
-The following example demonstrates constructing the service and saving game data.
+## Saving, loading, and deleting
 
 ```csharp
-var saveService = new SaveService(
-    new JsonSaveSerializer(),
-    new FileSaveStorage("saves/game.json"));
-
-var saveData = new GameSaveData
+SaveSlotSaveResult saved = await manager.SaveAsync(0, gameSaveData, allowOverwrite: false);
+if (saved.Status == SaveSlotSaveStatus.OverwriteRequired)
 {
-    SaveVersion = GameSaveData.CurrentSaveVersion,
+    // Request explicit overwrite permission from the game or player.
+}
 
-    Player = new PlayerSaveData
-    {
-        PositionDimension = PositionDimension.ThreeD,
-        Position3D = new Position3D(12.5f, 1f, -4.25f),
-        Health = 100,
-        Score = 0
-    }
-};
-
-// Save game data
-await saveService.SaveAsync(saveData);
-
-// Check whether a save exists
-bool hasSave = await saveService.HasSaveAsync();
-
-// Load game data
-GameSaveData? loadedData = await saveService.LoadAsync();
-
-// Delete the save
-await saveService.DeleteAsync();
+SaveSlotLoadResult loaded = await manager.LoadAsync(0);
+if (loaded.Status == SaveSlotLoadStatus.Loaded)
+{
+    GameSaveData data = loaded.SaveData!;
+}
 ```
 
-The example uses the default JSON serializer and local file storage implementations.
+Saving an occupied slot requires `allowOverwrite: true`. Gameplay commits first, metadata second. Overwrites preserve a valid existing `CreatedAt` and update `LastSavedAt` using the injected `TimeProvider` as a UTC `DateTimeOffset`.
 
-## Storage Behaviour
+If existing metadata is missing or corrupted, an overwrite still commits the new gameplay but does not fabricate a new `CreatedAt` or metadata file. It returns `SavedWithMetadataUnavailable` and retains a diagnostic. Likewise, a metadata write failure after gameplay commit returns that partial-success status; the gameplay save remains usable.
 
-`FileSaveStorage` accepts a trusted application path.
+Loading an empty slot returns `Empty`. Invalid gameplay returns `Corrupted` and leaves its file intact. Missing/corrupt metadata does not prevent valid gameplay loading. Delete is idempotent: it deletes gameplay then metadata. If metadata cleanup fails after gameplay deletion, the result reports incomplete cleanup; a later delete retries metadata cleanup.
 
-### Maximum File Size
+Expected outcomes use result statuses (`Empty`, `OverwriteRequired`, `Corrupted`, metadata-unavailable and incomplete-cleanup states). Unexpected gameplay infrastructure failures, such as filesystem access errors, propagate instead of being hidden.
 
-The default maximum load size is 10 MB.
+## Validation and JSON policy
 
-A different positive byte limit can be configured:
+JSON is human-readable and strict: malformed JSON, unknown properties, and missing required properties are rejected. Invalid persisted gameplay is reported as `InvalidDataException` by the V1 layer and as a corrupted-slot result by V2 loading.
 
-```csharp
-var storage = new FileSaveStorage(
-    "saves/game.json",
-    maximumSaveFileSizeBytes: 5 * 1024 * 1024);
-```
+Gameplay validation requires:
 
-The size limit is checked before the complete file is read into memory, including enforcement while reading the file in chunks.
+- current save version `1`;
+- a player and enemy collection with unique, non-empty enemy identifiers;
+- one explicit valid position discriminator per entity;
+- exactly one matching 2D or 3D coordinate object; and
+- finite coordinates (no `NaN` or infinity).
 
-### Missing Files and Errors
+Health and score are intentionally not restricted by arbitrary game rules.
 
-- Missing files return `null` when loading.
-- Missing files are handled harmlessly during deletion.
-- Access and other I/O failures propagate to the caller.
+## File safety, limits, cancellation, and synchronization
 
-### Save Writing Behaviour
+`FileSaveStorage` defaults to a 10 MB maximum read size and checks the file length before reading the entire file. Configure a different positive byte limit with `new FileSaveStorageFactory(maximumSaveFileSizeBytes)`.
 
-Save operations use a temporary file in the destination directory.
+Writes use a unique temporary file in the destination directory. The temporary file is flushed and closed before `File.Replace` or `File.Move` commits it, so a temporary-write or replacement failure preserves the existing destination where the filesystem supports those operations. Gameplay and metadata are independent commits, not a transaction.
 
-The process:
+Cancellation is cooperative during preparation and before the storage commit point. Cancellation before gameplay commit propagates and does not replace the gameplay save. Once gameplay has committed, cancellation or failure while writing metadata produces the documented partial-success result and cannot roll gameplay back.
 
-1. Creates a uniquely named temporary file.
-2. Writes the save data.
-3. Flushes and closes the file.
-4. Replaces the existing save using `File.Replace`, or moves the temporary file into place using `File.Move` for a first save.
+Every V2 slot operation (including initialization cleanup, save, load, delete, occupancy, and slot information) uses a static per-slot lock keyed by normalized root path. Separate slots can progress independently; managers in the same process that use the same normalized root coordinate on the same slot. Cross-process locking and coordination through filesystem aliases/symlinks are outside V2.
 
-This approach helps preserve the previous save if temporary-file writing fails.
+## Platform and recovery limitations
 
-However, replacement behaviour depends on the operating system and filesystem. It is not a universal guarantee of atomicity or crash durability.
+The supplied root path is trusted application input. Filesystem permissions, sharing behavior, and replacement atomicity vary by operating system and filesystem. Process crashes can leave uniquely named temporary files. V2 deliberately does not perform stale-temp recovery, automatic metadata repair, migration, backup, or cross-process locking.
 
-A process crash can leave a temporary file behind. V1 does not implement stale temporary-file recovery.
+## Deferred from V2
 
-### Concurrency
-
-Operations through `FileSaveStorage` instances targeting the same normalized path are serialized within the current process.
-
-The implementation does not guarantee:
-
-- Cross-process synchronization.
-- Coordination between symlink aliases.
-- Recovery after an unexpected process or system crash.
-
-### Cancellation
-
-File operations support cooperative cancellation.
-
-Cancellation is checked before and during temporary-file writing and up to the check immediately before replacement.
-
-Once the commit operation begins, cancellation does not roll back a committed save.
-
-## Requirements
-
-- .NET 10 SDK.
-- A compatible development environment.
-
-The core library does not require a game engine.
-
-## Building and Testing
-
-Clone the repository and navigate to the solution directory.
-
-Restore dependencies:
-
-```bash
-dotnet restore EngineIndependentSaveSystem.slnx
-```
-
-Build the solution:
-
-```bash
-dotnet build EngineIndependentSaveSystem.slnx --no-restore
-```
-
-Run the test suite:
-
-```bash
-dotnet test EngineIndependentSaveSystem.slnx --no-build
-```
-
-### Testing
-
-The project uses xUnit for automated testing.
-
-The test suite covers:
-
-- JSON serialization and deserialization.
-- 2D and 3D position data.
-- Save data validation.
-- Invalid and malformed data.
-- File creation and deletion.
-- Missing files and directories.
-- Maximum file-size enforcement.
-- Concurrent operations.
-- Cancellation behaviour.
-- Preservation of previous saves when replacement fails.
-
-## V1 Scope and Future Work
-
-The current version focuses on establishing a reusable engine-independent save architecture with JSON serialization and local file storage.
-
-The following features are deliberately outside the scope of V1:
-
-- Cloud storage.
-- Encryption.
-- Compression.
-- Multiple backup slots.
-- Automatic saving.
-- Save migrations.
-- Stale temporary-file recovery.
-- Cross-process locking.
-- Game-engine-specific adapters.
-
-These can be considered for future versions without expanding the responsibilities of the current implementation.
+Cloud storage, encryption, compression, backups, autosave, multiple slot groups, save migration, metadata repair, stale-temp recovery, cross-process locks, and engine adapters are intentionally deferred.
