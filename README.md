@@ -102,7 +102,7 @@ Health and score are intentionally not restricted by arbitrary game rules.
 
 ## File safety, limits, cancellation, and synchronization
 
-`FileSaveStorage` defaults to a 10 MB maximum read size and checks the file length before reading the entire file. Configure a different positive byte limit with `new FileSaveStorageFactory(maximumSaveFileSizeBytes)`.
+`FileSaveStorage` defaults to a 10 MiB maximum read size and checks the file length before reading the entire file. Configure a different positive byte limit with `new FileSaveStorageFactory(maximumSaveFileSizeBytes)`.
 
 Writes use a unique temporary file in the destination directory. The temporary file is flushed and closed before `File.Replace` or `File.Move` commits it, so a temporary-write or replacement failure preserves the existing destination where the filesystem supports those operations. Gameplay and metadata are independent commits, not a transaction.
 
